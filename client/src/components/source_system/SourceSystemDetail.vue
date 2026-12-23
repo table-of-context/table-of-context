@@ -1,0 +1,1743 @@
+<script setup lang="ts">
+import TableOfContextDetailCard from '../shared/TableOfContextDetailCard.vue';
+import TableOfContextDetailFacts from '../shared/TableOfContextDetailFacts.vue';
+import { sourceRoute, sourceTab } from '../technical_metadata/destinations';
+// Source browsing shares these page-class styles across the detail and its nested tabs.
+import './source-system-detail.css';
+import { anonymousVisitor } from '../../services/accessState';
+import SourceSystemOverview from './SourceSystemOverview.vue';
+import { isUnconnectedSyntheticSource } from './syntheticSource';
+import SourceSqlWarehouse from './SourceSqlWarehouse.vue';
+import SourceLineageAdapter from './SourceLineageAdapter.vue';
+import SourceSettingsCard from './SourceSettingsCard.vue';
+import SodaMappingOptions from './SodaMappingOptions.vue';
+import SourceScanProgressDialog from './SourceScanProgressDialog.vue';
+import { useSourceScanProgress } from '../../composables/useSourceScanProgress';
+import TableOfContextPage from '../shared/TableOfContextPage.vue';
+import { sourceSystemBreadcrumbs } from '../asset/assetBreadcrumbs';
+import TableOfContextPageNavigation from '../shared/TableOfContextPageNavigation.vue';
+import SourceTableOfContextCatalogs from './SourceTableOfContextCatalogs.vue';
+import TableOfContextActionsMenu from '../shared/TableOfContextActionsMenu.vue';
+import ManualAssetWorkbookDialog from './ManualAssetWorkbookDialog.vue';
+import { downloadManualAssetTemplate } from '../../services/manualAssetWorkbook';
+import type { ManualWorkbookResult } from '../../services/generated/manual_workbook_result';
+import TableOfContextPageHeader from '../shared/TableOfContextPageHeader.vue';
+import TableOfContextDetailLayout from '../shared/TableOfContextDetailLayout.vue';
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
+import { lazyComponent } from '../shared/lazyComponent';
+import {
+  ArrowRight,
+  CalendarDays,
+  Download,
+  Link2,
+  Pencil,
+  Play,
+  RefreshCw,
+  Server,
+  Upload,
+  X,
+} from '@lucide/vue';
+import TableOfContextStatusBadge from '../shared/TableOfContextStatusBadge.vue';
+import UserLink from '../shared/UserLink.vue';
+import SourceReconciliation from './SourceReconciliation.vue';
+import SourceAssetBrowser from './SourceAssetBrowser.vue';
+import SourceAssetDetails from './SourceAssetDetails.vue';
+import SourceDatabaseBrowser from './SourceDatabaseBrowser.vue';
+import SourceSystemSetup from './SourceSystemSetup.vue';
+import SourceSystemRecords from './SourceSystemRecords.vue';
+import SourceOperationHistory from './SourceOperationHistory.vue';
+import SourceFilterGroups from './SourceFilterGroups.vue';
+import { getEffectiveCapabilities } from '../../services/authorization';
+import { getUserIdentities } from '../../services/auth';
+import { getSourceLineage } from '../../services/sourceLineage';
+import type { SourceLineageRead } from '../../services/generated/source_lineage_read';
+import type { ConnectorOptionField } from '../../services/generated/connector_option_field';
+import {
+  getSourceConnection,
+  getSourceSchedule,
+  getSourceSystem,
+  getSourceRelationshipCount,
+  listSourceContainers,
+  sourceTypeLabel,
+  testSourceConnection,
+  updateSourceSystem,
+} from '../../services/sourceSystems';
+import { listPolicies, type PolicyRead } from '../../services/sourceScanPolicies';
+import type { SourceSystemDetailView } from '../../services/sourceSystems';
+import type { SourceSystemConnectionRead } from '../../services/generated/source_system_connection_read';
+import type { SourceSystemSyncScheduleRead } from '../../services/generated/source_system_sync_schedule_read';
+import type { SourceSystemSyncRunRead } from '../../services/generated/source_system_sync_run_read';
+import type { SourceContainerRead } from '../../services/generated/source_container_read';
+
+const props = withDefaults(defineProps<{ systemId: number; activeTab?: string }>(), {
+  activeTab: 'overview',
+});
+const emit = defineEmits<{ navigate: [route: string] }>();
+const system = ref<SourceSystemDetailView | null>(null);
+// Optional totals never block source identity, history or live progress.
+const relationshipCountLoading = ref(false);
+const relationshipCountError = ref(false);
+// Configuration controls require administrator authority, independently of catalogue reads.
+const canManage = ref(false);
+// Keep the browse view available alongside an explicitly entered edit mode.
+const ManualAssetEditor = lazyComponent(() => import('../asset/ManualAssetEditor.vue'));
+const editingManualTables = ref(false);
+const tableEditTrigger = ref<HTMLButtonElement>();
+const canManageAssets = ref(false);
+const workbookOpen = ref(false);
+const templatePending = ref(false);
+const canAccessFilterGroups = ref(false);
+// Description editing and saved-scan execution do not confer configuration access.
+const canEditDescription = ref(false);
+const canInitiateScan = ref(false);
+// A signed-in catalogue reader sees source identity and inventory without operational panels.
+const catalogueOnly = computed(
+  () => !anonymousVisitor.value && !canManage.value && !canInitiateScan.value,
+);
+const descriptionEditing = ref(false);
+const descriptionDraft = ref('');
+const descriptionSaving = ref(false);
+const descriptionError = ref('');
+const connection = ref<SourceSystemConnectionRead | null>(null);
+const schedule = ref<SourceSystemSyncScheduleRead | null>(null);
+const lineage = ref<SourceLineageRead | null>(null);
+const lineageLoading = ref(false);
+const lineageError = ref('');
+const containers = ref<SourceContainerRead[]>([]);
+const publishedPolicy = ref<PolicyRead>();
+const policyReadError = ref('');
+const run = ref<SourceSystemSyncRunRead | null>(null);
+const loading = ref(true);
+const testing = ref(false);
+const error = ref('');
+const settingsError = ref('');
+const notice = ref('');
+const serverVersion = ref<string | null>(null);
+const refreshKey = ref(0);
+const editing = computed(() => props.activeTab === 'edit');
+const ownerName = ref('');
+const ownerLoading = ref(false);
+const ownerError = ref('');
+const selectedAsset = ref<number | null>(null);
+let disposed = false;
+let revision = 0;
+// A durable run stays observable independently of the dialog's open state.
+const {
+  open: progressOpen,
+  submitting: busy,
+  progress,
+  connectionError: progressConnectionError,
+  startError,
+  monitor,
+  stop: stopMonitoring,
+  start: startScan,
+  reconnect,
+  cancel: cancelScan,
+  cancelling,
+  reset: resetScan,
+} = useSourceScanProgress(
+  () => props.systemId,
+  run,
+  async (status) => {
+    notice.value =
+      status === 'succeeded'
+        ? isSoda.value
+          ? 'Quality scan completed successfully.'
+          : 'Metadata scan completed successfully.'
+        : status === 'partially_succeeded'
+          ? 'Scan partially succeeded. Review scan history before retrying.'
+          : `Scan ${status}. Review scan history before retrying.`;
+    await load(false);
+  },
+);
+const activeRun = computed(() =>
+  ['queued', 'running'].includes(run.value?.status ?? system.value?.sync_status ?? ''),
+);
+// Manual sources retain their catalogue tabs without connector operations.
+const manualSource = computed(() => system.value?.source_type === 'manual');
+const unconnectedSynthetic = computed(
+  () => !!system.value && isUnconnectedSyntheticSource(system.value),
+);
+const configurationOnly = computed(
+  () => system.value?.connector_configuration?.flow === 'configuration',
+);
+const isSoda = computed(() => system.value?.connector_configuration?.code === 'soda');
+// Physical Source Systems are root nodes; quality-only provider navigation stays unchanged.
+const physicalBreadcrumbs = computed(() => sourceSystemBreadcrumbs(system.value?.name));
+// An explicitly anonymous REST connection is ready without a stored secret; bearer and MySQL still require one.
+const anonymousConnection = computed(() => {
+  const options = connection.value?.connection_options_json;
+  const profile = system.value?.connector_configuration;
+  const selector = profile?.authentication_option;
+  const mode =
+    selector && options && selector in options
+      ? (options as Record<string, unknown>)[selector]
+      : profile?.default_authentication;
+  return (
+    profile?.authentication_modes?.some(
+      (value) => value.code === mode && value.credential_kind === 'none',
+    ) ?? false
+  );
+});
+const canScan = computed(
+  () =>
+    !manualSource.value &&
+    !unconnectedSynthetic.value &&
+    (isSoda.value ? canManage.value : canInitiateScan.value) &&
+    (!configurationOnly.value || isSoda.value) &&
+    (!isSoda.value || Object.keys(sodaMapping.value?.catalog_asset_ids ?? {}).length > 0) &&
+    !busy.value &&
+    system.value?.is_active &&
+    (canManage.value
+      ? (system.value.credentials_configured || anonymousConnection.value) &&
+        connection.value?.is_enabled
+      : system.value.connection_configured),
+);
+// Catalog-root browsing follows adapter capabilities; it does not enable Unity Catalog's mapping workflow.
+const hasCatalogRoots = computed(
+  () => system.value?.connector_configuration?.container_kinds?.[0] === 'catalog',
+);
+// Prefer the registered adapter's name while retaining historical source labels for older responses.
+const sourceTypeName = computed(
+  () =>
+    system.value?.connector_configuration?.name || sourceTypeLabel(system.value?.source_type || ''),
+);
+const connectionOptions = computed(
+  () => new Map<string, unknown>(Object.entries(connection.value?.connection_options_json ?? {})),
+);
+const sodaMapping = computed(() => {
+  const options = connection.value?.connection_options_json;
+  return system.value?.connector_configuration?.code === 'soda' &&
+    options &&
+    'datasource_ids' in options
+    ? options
+    : null;
+});
+const authenticationLabel = computed(() => {
+  const profile = system.value?.connector_configuration;
+  const mode = profile?.authentication_option
+    ? (connectionOptions.value.get(profile.authentication_option) ?? profile.default_authentication)
+    : profile?.default_authentication;
+  return (
+    profile?.authentication_modes?.find((item) => item.code === mode)?.label ??
+    (profile?.credential_kind === 'token' ? 'Token' : 'Username and password')
+  );
+});
+const connectorSettings = computed(() =>
+  (system.value?.connector_configuration?.option_fields ?? []).map((field) => ({
+    key: field.key,
+    label: field.label,
+    value: optionLabel(
+      field,
+      connectionOptions.value.has(field.key)
+        ? connectionOptions.value.get(field.key)
+        : field.default,
+    ),
+  })),
+);
+function optionLabel(field: ConnectorOptionField, value: unknown): string {
+  if (value == null || value === '' || (Array.isArray(value) && !value.length))
+    return ['schemas', 'names'].includes(field.kind) ? 'No filter (all accessible)' : 'Not set';
+  if (Array.isArray(value)) return value.join(', ');
+  if (typeof value === 'boolean') return value ? 'Yes' : 'No';
+  return field.choices?.find((choice) => choice.value === String(value))?.label ?? String(value);
+}
+const healthLabel = computed(
+  () =>
+    ({
+      succeeded: 'Connected',
+      failed: 'Connection failed',
+      untested: 'Not tested',
+      not_configured: 'Not configured',
+    })[system.value?.connection_health ?? 'not_configured'],
+);
+// Adapter-declared dataset/field semantics keep document stores out of relational labels and mapping flows.
+const datasetType = computed(() => system.value?.connector_configuration?.dataset_type ?? 'table');
+const fieldType = computed(() => system.value?.connector_configuration?.field_type ?? 'column');
+// Deployment targets belong to a Unity Catalog registration and administrator settings.
+const canManageTableOfContextCatalogs = computed(
+  () =>
+    canManage.value &&
+    ['unity_catalog', 'databricks_unity_catalog'].includes(system.value?.source_type ?? ''),
+);
+
+// Domain-owned Unity Catalog connections inherit ownership without a catalog mapping workspace.
+const canMapCatalogs = computed(
+  () => canManageTableOfContextCatalogs.value && system.value?.data_domain_id == null,
+);
+
+const tabs = computed(() =>
+  configurationOnly.value
+    ? [
+        { key: 'overview', label: 'Overview' },
+        ...(canManage.value && isSoda.value
+          ? [{ key: 'catalog-mapping', label: 'Catalog mapping' }]
+          : []),
+        ...((canManage.value || anonymousVisitor.value) && isSoda.value
+          ? [{ key: 'history', label: 'Scan history' }]
+          : []),
+        ...(canManageTableOfContextCatalogs.value
+          ? [{ key: 'reconciliation', label: 'Reconciliation' }]
+          : []),
+        ...(canManage.value ? [{ key: 'settings', label: 'Settings' }] : []),
+      ]
+    : [
+        { key: 'overview', label: 'Overview' },
+        // One Data Assets section opens the catalog hierarchy, including schemas, tables and columns.
+        ...(hasCatalogRoots.value
+          ? [{ key: 'catalogs', label: 'Data Assets' }]
+          : [
+              {
+                key: 'databases',
+                label: 'Databases',
+                count: system.value?.asset_counts.database,
+              },
+              {
+                key: 'tables',
+                label:
+                  datasetType.value === 'collection' ? 'Collections & views' : 'Tables & views',
+                count: system.value
+                  ? (system.value.asset_counts[datasetType.value] ?? 0) +
+                    (system.value.asset_counts.view ?? 0)
+                  : undefined,
+              },
+              {
+                key: 'columns',
+                label: fieldType.value === 'field' ? 'Fields' : 'Columns',
+                count: system.value?.asset_counts[fieldType.value],
+              },
+              ...(!anonymousVisitor.value && !catalogueOnly.value
+                ? [
+                    {
+                      key: 'relationships',
+                      label: 'Relationships',
+                      count: system.value?.relationship_count,
+                    },
+                  ]
+                : []),
+            ]),
+        ...(!manualSource.value && !catalogueOnly.value
+          ? [{ key: 'history', label: 'Scan history' }]
+          : []),
+        // Catalog mapping is available directly for Unity Catalog administrators.
+        ...(canMapCatalogs.value ? [{ key: 'mapping-catalogs', label: 'Mapping Catalogs' }] : []),
+        // Database connectors retain one source-level Data Domain rather than a catalog delegation workflow.
+        ...(manualSource.value ||
+        system.value?.connector_configuration?.flow === 'database' ||
+        !(canManage.value || canAccessFilterGroups.value)
+          ? []
+          : [{ key: 'filter-groups', label: 'Filter Groups' }]),
+        ...(canManageTableOfContextCatalogs.value
+          ? [{ key: 'table-of-context-catalogs', label: 'Table of Context catalogs' }]
+          : []),
+        ...(canManageTableOfContextCatalogs.value
+          ? [{ key: 'reconciliation', label: 'Reconciliation' }]
+          : []),
+        ...(canManage.value ? [{ key: 'settings', label: 'Settings' }] : []),
+      ],
+);
+function date(value?: string | null) {
+  return value
+    ? new Date(`${value}${/Z|[+-]\d\d:\d\d$/.test(value) ? '' : 'Z'}`).toLocaleString('en-GB', {
+        dateStyle: 'medium',
+        timeStyle: 'short',
+      })
+    : '—';
+}
+function tab(key: string) {
+  // The navigation component emits the selected section as a string.
+  const destination = sourceTab(key);
+  if (!destination) return;
+  selectedAsset.value = null;
+  emit('navigate', sourceRoute(props.systemId, destination));
+}
+async function closeTableEditor(count?: number) {
+  // Refresh the inventory after a successful transaction and restore keyboard focus.
+  editingManualTables.value = false;
+  if (count) {
+    notice.value = count === 1 ? '1 Asset saved.' : `${count} Assets saved.`;
+    void load(false);
+  }
+  await nextTick();
+  tableEditTrigger.value?.focus();
+}
+async function downloadTemplate() {
+  // Keep template downloads scoped to the source the user is viewing.
+  if (!system.value || templatePending.value) return;
+  templatePending.value = true;
+  try {
+    await downloadManualAssetTemplate(system.value.code);
+  } catch (caught) {
+    notice.value =
+      caught instanceof Error ? caught.message : 'The template could not be downloaded.';
+  } finally {
+    templatePending.value = false;
+  }
+}
+function workbookImported(result: ManualWorkbookResult) {
+  // Refresh inventory and show the committed receipt after the dialog closes.
+  workbookOpen.value = false;
+  notice.value = `Asset metadata imported. ${result.created ?? 0} created · ${result.updated ?? 0} updated · ${result.unchanged ?? 0} unchanged.`;
+  void load(false);
+}
+async function load(startMonitor = true) {
+  const current = ++revision;
+  loading.value = true;
+  error.value = '';
+  try {
+    const [result, capabilities] = await Promise.all([
+      getSourceSystem(props.systemId, false),
+      getEffectiveCapabilities('source_system', { resourceId: props.systemId }).catch(() => null),
+    ]);
+    if (disposed || current !== revision) return;
+    system.value = result;
+    canManage.value = capabilities?.edit === true;
+    canManageAssets.value = capabilities?.manage_assets === true;
+    canAccessFilterGroups.value = capabilities?.access_filter_groups === true;
+    canEditDescription.value = capabilities?.edit_description === true;
+    canInitiateScan.value = !manualSource.value && (capabilities?.scan === true || canManage.value);
+    if (!catalogueOnly.value) void loadRelationshipCount(current);
+    void loadOwner(result.application_owner_id, current);
+    run.value = result.active_sync_run ?? result.latest_sync_run;
+    refreshKey.value += 1;
+    if (
+      (startMonitor || result.active_sync_run) &&
+      canInitiateScan.value &&
+      activeRun.value &&
+      run.value
+    )
+      monitor(run.value.id);
+    // Read the active immutable snapshot after reload; a newer draft must not replace this summary.
+    publishedPolicy.value = undefined;
+    policyReadError.value = '';
+    if (canManage.value && result.active_scan_policy_id) {
+      void listPolicies(props.systemId)
+        .then((policies) => {
+          if (!disposed && current === revision)
+            publishedPolicy.value = policies.find(
+              (policy) => policy.id === result.active_scan_policy_id,
+            );
+        })
+        .catch(() => {
+          if (!disposed && current === revision)
+            policyReadError.value = 'Unable to load the published scan policy. Refresh to retry.';
+        });
+    }
+    settingsError.value = '';
+    lineage.value = null;
+    lineageError.value = '';
+    // Delegated editors can inspect mappings without authority to read connection credentials or schedules.
+    if (
+      manualSource.value ||
+      !canManage.value ||
+      (props.activeTab === 'filter-groups' && result.connection_health === 'not_configured')
+    ) {
+      connection.value = null;
+      schedule.value = null;
+      containers.value = [];
+      return;
+    }
+    try {
+      const [settings, timing, choices] = await Promise.all([
+        getSourceConnection(props.systemId),
+        !configurationOnly.value || isSoda.value
+          ? getSourceSchedule(props.systemId)
+          : Promise.resolve(null),
+        configurationOnly.value ? Promise.resolve([]) : listSourceContainers(props.systemId),
+      ]);
+      if (disposed || current !== revision) return;
+      connection.value = settings;
+      schedule.value = timing;
+      containers.value = choices;
+      if (props.activeTab === 'settings' && !configurationOnly.value) void loadLineage(current);
+    } catch {
+      if (!disposed && current === revision)
+        settingsError.value =
+          'Unable to load connection, schedule or filter settings. Refresh to retry.';
+    }
+  } catch {
+    if (!disposed && current === revision)
+      error.value = 'Unable to load source system. Please retry.';
+  } finally {
+    if (!disposed && current === revision) loading.value = false;
+  }
+}
+async function loadRelationshipCount(current = revision) {
+  // Discard results from a previous source/reload; a failed count is unknown rather than zero.
+  if (system.value) system.value.relationship_count = null;
+  relationshipCountLoading.value = true;
+  relationshipCountError.value = false;
+  try {
+    const result = await getSourceRelationshipCount(props.systemId);
+    if (disposed || current !== revision) return;
+    if (result.status !== 'available' || result.count === null) {
+      relationshipCountError.value = true;
+    } else if (system.value) system.value.relationship_count = result.count;
+  } catch {
+    if (!disposed && current === revision) relationshipCountError.value = true;
+  } finally {
+    if (!disposed && current === revision) relationshipCountLoading.value = false;
+  }
+}
+async function loadLineage(current: number) {
+  lineageLoading.value = true;
+  lineageError.value = '';
+  try {
+    const result = await getSourceLineage(props.systemId);
+    if (!disposed && current === revision) lineage.value = result;
+  } catch {
+    if (!disposed && current === revision)
+      lineageError.value =
+        'Unable to load lineage settings. Retry to view the saved configuration.';
+  } finally {
+    if (!disposed && current === revision) lineageLoading.value = false;
+  }
+}
+async function loadOwner(ownerId: number | null, current: number) {
+  ownerName.value = '';
+  ownerError.value = '';
+  ownerLoading.value = ownerId !== null;
+  if (ownerId === null) return;
+  try {
+    const users = await getUserIdentities([ownerId]);
+    if (disposed || current !== revision) return;
+    const owner = users.find((user) => user.id === ownerId);
+    if (!owner) {
+      ownerError.value = 'Application owner could not be found.';
+      return;
+    }
+    ownerName.value = [owner.firstname, owner.lastname].filter(Boolean).join(' ') || owner.username;
+  } catch {
+    if (!disposed && current === revision) ownerError.value = 'Unable to load application owner.';
+  } finally {
+    if (!disposed && current === revision) ownerLoading.value = false;
+  }
+}
+async function saveDescription() {
+  // Submit only prose, so an owner cannot accidentally change privileged source settings.
+  if (!canEditDescription.value || descriptionSaving.value) return;
+  descriptionSaving.value = true;
+  descriptionError.value = '';
+  try {
+    await updateSourceSystem(props.systemId, { description: descriptionDraft.value });
+    descriptionEditing.value = false;
+    await load(false);
+  } catch {
+    descriptionError.value = 'Unable to save the description. Refresh and try again.';
+  } finally {
+    descriptionSaving.value = false;
+  }
+}
+
+async function testConnection() {
+  // Anonymous local REST connections are testable without manufacturing a stored credential.
+  if (testing.value || !(system.value?.credentials_configured || anonymousConnection.value)) return;
+  testing.value = true;
+  error.value = '';
+  notice.value = '';
+  try {
+    const result = await testSourceConnection(props.systemId);
+    if (disposed) return;
+    serverVersion.value = result.server_version ?? null;
+    notice.value = result.success
+      ? `Connection successful${result.latency_ms != null ? ` · ${Math.round(result.latency_ms)} ms` : ''}`
+      : 'Connection failed. Check the saved connection settings.';
+    // The test result already contains the saved connection evidence; keep the inventory and header mounted.
+    const health = result.success ? 'succeeded' : 'failed';
+    if (system.value) {
+      system.value.connection_health = health;
+      system.value.last_connection_test_at = result.checked_at;
+    }
+    if (connection.value) {
+      connection.value.last_connection_test_status = health;
+      connection.value.last_connection_test_at = result.checked_at;
+      connection.value.last_connection_test_message = result.sanitized_message ?? null;
+    }
+  } catch {
+    if (!disposed)
+      error.value = 'Connection test unavailable. Check the saved settings and try again.';
+  } finally {
+    if (!disposed) testing.value = false;
+  }
+}
+async function refreshSodaMapping() {
+  // Update scan eligibility and Settings as soon as the mapping is saved or cleared.
+  const id = props.systemId;
+  const current = revision;
+  try {
+    const updated = await getSourceConnection(id);
+    if (!disposed && current === revision && id === props.systemId) connection.value = updated;
+  } catch {
+    if (!disposed && current === revision)
+      notice.value =
+        'Catalog mapping was saved, but connection settings could not be refreshed. Reload the page before scanning.';
+  }
+}
+async function queueScan() {
+  // A separate action makes creating another durable request deliberate rather than a progress-dialog side effect.
+  if (!canScan.value) return;
+  await startScan(true);
+  error.value = startError.value;
+  if (props.activeTab === 'history') refreshKey.value += 1;
+}
+async function sync() {
+  // Reopening progress follows the existing execution; queueing another request is a separate action.
+  if (unconnectedSynthetic.value || (isSoda.value ? !canManage.value : !canInitiateScan.value))
+    return;
+  if (activeRun.value || busy.value) {
+    progressOpen.value = true;
+    return;
+  }
+  if (!canScan.value) return;
+  error.value = '';
+  notice.value = '';
+  const previousRun = run.value?.id;
+  await startScan();
+  if (!disposed) {
+    error.value = startError.value;
+    // An accepted execution belongs in history immediately, independently of whether its dialog remains open.
+    if (props.activeTab === 'history' && run.value?.id && run.value.id !== previousRun)
+      refreshKey.value += 1;
+  }
+}
+function edit() {
+  // Both entry points use a reloadable editor URL rather than a hidden local mode.
+  tab('edit');
+}
+watch(
+  () => props.systemId,
+  () => {
+    resetScan();
+    workbookOpen.value = false;
+    editingManualTables.value = false;
+    void load();
+  },
+  { immediate: true },
+);
+watch(
+  () => props.activeTab,
+  (value) => {
+    if (value !== 'tables') editingManualTables.value = false;
+    if (value === 'settings' && !loading.value && canManage.value) void loadLineage(revision);
+  },
+);
+onBeforeUnmount(() => {
+  disposed = true;
+  revision += 1;
+  stopMonitoring();
+});
+
+// The page owns available sections, labels and business scope; navigation owns their controls.
+const pageNavigationItems = computed(() =>
+  tabs.value.map((item) => ({
+    ...item,
+    id: item.key,
+    controlId: `source-system-${item.key}`,
+    count: item.count?.toLocaleString(),
+    href: '#' + sourceRoute(props.systemId, sourceTab(item.key)),
+  })),
+);
+</script>
+
+<template>
+  <SourceScanProgressDialog
+    :connector-type="system?.connector_configuration?.code"
+    :scope-notice="system?.connector_configuration?.discovery_notice"
+    :open="progressOpen"
+    :source-name="system?.name ?? 'Source system'"
+    :run="run"
+    :progress="progress"
+    :submitting="busy"
+    :connection-error="progressConnectionError"
+    :start-error="startError"
+    :cancelling="cancelling"
+    :can-cancel="canManage"
+    @cancel="cancelScan"
+    @close="progressOpen = false"
+    @reconnect="reconnect"
+  />
+  <TableOfContextPage
+    as="div"
+    class="source-detail-page"
+    :class="{
+      'source-detail-page--history': activeTab === 'history',
+      'source-detail-page--overview': activeTab === 'overview',
+    }"
+    :aria-busy="loading"
+    hero-family="source-system"
+    title-id="source-detail-title"
+    :hero-visible="!!(system && !loading)"
+    :breadcrumb-hierarchy="!isSoda"
+    :breadcrumbs="
+      !isSoda
+        ? physicalBreadcrumbs
+        : [
+            { label: 'Home', href: '#discover' },
+            { label: 'Source systems', href: '#admin/technical-metadata/source-systems' },
+            {
+              label: system?.name || 'Source system',
+              href: system && activeTab !== 'overview' ? '#' + sourceRoute(systemId) : undefined,
+            },
+            ...(activeTab !== 'overview'
+              ? [
+                  {
+                    label: editing
+                      ? 'Edit source system'
+                      : (tabs.find((item) => item.key === activeTab)?.label ?? activeTab),
+                  },
+                ]
+              : []),
+          ]
+    "
+    ><template #header
+      ><TableOfContextPageHeader
+        v-if="system"
+        embedded
+        hero-family="source-system"
+        entity-emphasis="detail"
+        variant="banner"
+        :show-brand-statement="false"
+        class="source-detail-header"
+      >
+        <!-- Shared identity tracks align the source with other detail page headers. -->
+        <template #title>
+          <div class="source-title-row page-header__title-row">
+            <h1 id="source-detail-title" class="page-header__title">
+              {{ editing ? `Edit ${system.name}` : system.name }}
+            </h1>
+            <TableOfContextStatusBadge
+              v-if="!editing"
+              :label="
+                manualSource
+                  ? 'Manual metadata'
+                  : activeTab === 'overview' || catalogueOnly || anonymousVisitor
+                    ? system.environment || 'Environment not set'
+                    : healthLabel
+              "
+              :tone="
+                activeTab === 'overview' || catalogueOnly || anonymousVisitor
+                  ? 'neutral'
+                  : system.connection_health === 'succeeded'
+                    ? 'success'
+                    : system.connection_health === 'failed'
+                      ? 'warning'
+                      : 'neutral'
+              "
+              with-indicator
+            />
+          </div>
+        </template>
+        <template #metadata>
+          <p v-if="!editing" class="source-meta">
+            <span>{{
+              system ? [sourceTypeName, serverVersion].filter(Boolean).join(' ') : 'Loading...'
+            }}</span
+            ><template v-if="activeTab === 'overview' || catalogueOnly || anonymousVisitor"
+              ><span>{{
+                system.application_domain_name || 'No Application Domain'
+              }}</span></template
+            ><template v-else
+              ><span>{{ system?.environment || '—' }}</span
+              ><span v-if="canManage">{{ connection?.host || '—' }}</span></template
+            >
+          </p>
+          <p v-if="editing || activeTab !== 'history'" class="source-description">
+            {{
+              editing
+                ? manualSource
+                  ? 'Review source information.'
+                  : 'Review source information, connection settings and metadata discovery.'
+                : system.description || '—'
+            }}
+          </p>
+        </template>
+        <template #action
+          ><div v-if="!editing" class="source-header-actions">
+            <div class="source-header-buttons">
+              <TableOfContextActionsMenu
+                v-if="manualSource && system.is_active && canManageAssets"
+                :key="system.id"
+                label="Asset maintenance actions"
+                compact
+                mobile-align="right"
+              >
+                <button
+                  class="action-item"
+                  role="menuitem"
+                  type="button"
+                  :disabled="templatePending"
+                  @click="downloadTemplate"
+                >
+                  <Download aria-hidden="true" /><span>Download Excel template</span>
+                </button>
+                <button
+                  class="action-item"
+                  role="menuitem"
+                  type="button"
+                  @click="workbookOpen = true"
+                >
+                  <Upload aria-hidden="true" /><span>Upload asset metadata…</span>
+                </button>
+              </TableOfContextActionsMenu>
+              <button
+                v-if="canManage && !manualSource"
+                type="button"
+                class="button button-secondary secondary-button"
+                :disabled="
+                  !canManage ||
+                  testing ||
+                  loading ||
+                  !(system?.credentials_configured || anonymousConnection) ||
+                  !connection?.is_enabled
+                "
+                @click="testConnection"
+              >
+                <RefreshCw :size="16" aria-hidden="true" />{{
+                  testing ? 'Testing connection...' : 'Test connection'
+                }}
+              </button>
+              <button
+                v-if="
+                  activeRun && ((!configurationOnly && canInitiateScan) || (isSoda && canManage))
+                "
+                type="button"
+                class="button secondary-button"
+                :disabled="!canScan"
+                @click="queueScan"
+              >
+                Queue another scan
+              </button>
+              <button
+                v-if="
+                  !catalogueOnly &&
+                  (unconnectedSynthetic ||
+                    (!manualSource && (!configurationOnly || (isSoda && canManage))))
+                "
+                type="button"
+                class="button save-button"
+                :disabled="
+                  unconnectedSynthetic ||
+                  (isSoda ? !canManage : !canInitiateScan) ||
+                  (!activeRun && !busy && !canScan)
+                "
+                @click="sync"
+              >
+                <Play :size="16" aria-hidden="true" />{{
+                  busy
+                    ? 'Queueing…'
+                    : activeRun
+                      ? 'In Progress'
+                      : isSoda
+                        ? 'Scan quality'
+                        : 'Scan metadata'
+                }}
+              </button>
+            </div>
+            <div
+              v-if="
+                !catalogueOnly &&
+                !manualSource &&
+                !configurationOnly &&
+                activeTab !== 'history' &&
+                activeTab !== 'overview'
+              "
+              class="source-last-scan"
+            >
+              <span>Last scanned {{ date(system?.last_successful_sync_at) }}</span
+              ><TableOfContextStatusBadge
+                v-if="run"
+                :label="run.status.replace(/_/g, ' ')"
+                :tone="
+                  run.status === 'succeeded'
+                    ? 'success'
+                    : run.status === 'failed'
+                      ? 'warning'
+                      : 'neutral'
+                "
+              />
+            </div>
+          </div> </template></TableOfContextPageHeader
+    ></template>
+
+    <!-- Page sections share the unboxed navigation band used by Asset detail pages. -->
+    <template v-if="!editing" #navigation
+      ><div class="source-detail-shell">
+        <TableOfContextPageNavigation
+          scope="page"
+          class="source-tabs technical-metadata-tabs"
+          aria-label="Source system sections"
+          :items="pageNavigationItems"
+          :active-id="activeTab"
+          mode="links"
+          @select="
+            (id, event) => {
+              event.preventDefault();
+              tab(id);
+            }
+          "
+        /></div
+    ></template>
+    <div v-if="notice" class="source-notice" role="status">
+      <span>{{ notice }}</span>
+      <button
+        type="button"
+        class="source-icon-button"
+        aria-label="Dismiss notification"
+        @click="notice = ''"
+      >
+        <X :size="16" aria-hidden="true" />
+      </button>
+    </div>
+    <p v-if="error" class="source-error" role="alert">
+      {{ error }} <button type="button" class="source-text-button" @click="load()">Retry</button>
+    </p>
+    <p v-if="settingsError" class="source-error" role="alert">
+      {{ settingsError }}
+      <button type="button" class="source-text-button" @click="load()">Refresh</button>
+    </p>
+    <TableOfContextDetailLayout
+      sidebar="source"
+      position="left"
+      collapse="navigation"
+      v-if="loading && !system"
+      class="source-overview-grid"
+    >
+      <section class="source-card source-skeleton" role="status">
+        Loading source properties...
+      </section>
+      <section class="source-card source-skeleton" role="status">
+        Loading discovered metadata...
+      </section>
+    </TableOfContextDetailLayout>
+    <template v-if="system">
+      <ManualAssetWorkbookDialog
+        v-if="workbookOpen && manualSource && canManageAssets"
+        :key="system.id"
+        :source-code="system.code"
+        :source-name="system.name"
+        @close="workbookOpen = false"
+        @imported="workbookImported"
+      />
+      <SourceSystemSetup
+        v-if="editing && canManage"
+        :key="system.id"
+        :system="system"
+        :source-types="[{ code: system.source_type, name: sourceTypeName }]"
+        guided-edit
+        @cancel="tab('settings')"
+        @saved="(_source, destination) => tab(destination ?? 'settings')"
+      />
+      <p v-else-if="editing && !loading" class="source-error" role="alert">
+        You do not have permission to edit this source system.
+      </p>
+      <SourceFilterGroups
+        v-if="activeTab === 'filter-groups' && (canManage || canAccessFilterGroups)"
+        :source="system"
+        @changed="load(false)"
+      />
+      <p v-else-if="activeTab === 'filter-groups'" class="source-error" role="alert">
+        You do not have permission to access Filter Groups for this source system.
+      </p>
+      <SourceSystemSetup
+        v-if="activeTab === 'mapping-catalogs' && canMapCatalogs"
+        :key="`mapping-${system.id}`"
+        :system="system"
+        :source-types="[{ code: system.source_type, name: sourceTypeName }]"
+        mapping-only
+        @saved="tab('overview')"
+      />
+      <p v-else-if="activeTab === 'mapping-catalogs'" class="source-error" role="alert">
+        Catalog mapping is available only to administrators of Unity Catalog connections with shared
+        data ownership.
+      </p>
+      <SourceTableOfContextCatalogs
+        v-if="activeTab === 'table-of-context-catalogs' && canManageTableOfContextCatalogs"
+        :key="system.id"
+        :source-id="system.id"
+      />
+      <template v-if="activeTab === 'reconciliation'">
+        <SourceReconciliation v-if="canManageTableOfContextCatalogs" :source-id="system.id" />
+        <p v-else class="source-error" role="alert">
+          Reconciliation is available to Unity Catalog source administrators.
+        </p>
+      </template>
+      <template v-if="activeTab === 'catalog-mapping'">
+        <p v-if="!canManage || !isSoda" class="source-error" role="alert">
+          Soda catalog mapping is available only to administrators of Soda Source Systems.
+        </p>
+        <p v-else-if="settingsError" class="source-error" role="alert">{{ settingsError }}</p>
+        <p v-else-if="!connection" class="source-card" role="status">
+          {{
+            loading
+              ? 'Loading saved Soda connection…'
+              : 'Save a Soda connection before mapping catalogs.'
+          }}
+        </p>
+        <SodaMappingOptions
+          v-else
+          :key="system.id"
+          :connection="connection"
+          @saved="refreshSodaMapping"
+        />
+      </template>
+      <SourceSystemOverview
+        v-if="
+          activeTab === 'overview' &&
+          (!configurationOnly || isSoda || catalogueOnly || unconnectedSynthetic)
+        "
+        :system="system"
+        :refresh-key="refreshKey"
+        :can-scan="!!canScan"
+        :quality="isSoda"
+        :catalogue-only="catalogueOnly"
+        :configuration-only="configurationOnly"
+        :can-manage-catalog-mapping="canManage"
+        :relationship-count-loading="relationshipCountLoading"
+        :relationship-count-error="relationshipCountError"
+        @retry-relationship-count="loadRelationshipCount()"
+        @navigate="tab"
+        @scan="sync"
+      >
+        <template #about>
+          <TableOfContextDetailCard title="About this source" class="source-info-card">
+            <template #actions
+              ><button
+                v-if="canManage"
+                type="button"
+                class="button button-secondary secondary-button"
+                @click="edit"
+              >
+                <Pencil :size="14" aria-hidden="true" /> Edit
+              </button></template
+            >
+            <!-- Owners can maintain the source description without opening privileged setup. -->
+            <button
+              v-if="canEditDescription && !canManage && !descriptionEditing"
+              type="button"
+              class="button button-secondary"
+              @click="
+                descriptionDraft = system.description || '';
+                descriptionEditing = true;
+                descriptionError = '';
+              "
+            >
+              Edit description
+            </button>
+            <form
+              v-if="descriptionEditing && canEditDescription"
+              class="source-description-editor"
+              @submit.prevent="saveDescription"
+            >
+              <label for="source-description" class="glossary-form-label">Description</label>
+              <textarea
+                id="source-description"
+                class="glossary-form-control glossary-form-control--textarea"
+                v-model="descriptionDraft"
+                rows="4"
+                :disabled="descriptionSaving"
+              />
+              <p v-if="descriptionError" role="alert" class="source-error">
+                {{ descriptionError }}
+              </p>
+              <button type="submit" class="button button-primary" :disabled="descriptionSaving">
+                {{ descriptionSaving ? 'Saving…' : 'Save description' }}
+              </button>
+              <button
+                type="button"
+                class="button button-secondary"
+                :disabled="descriptionSaving"
+                @click="descriptionEditing = false"
+              >
+                Cancel
+              </button>
+            </form>
+            <p v-if="!descriptionEditing" class="source-description">
+              {{ system.description || 'No description provided.' }}
+            </p>
+            <TableOfContextDetailFacts layout="rows" class="source-properties">
+              <div>
+                <dt>Application Domain</dt>
+                <dd>
+                  <a
+                    v-if="system.application_domain_id != null"
+                    :href="`#application-domains/${system.application_domain_id}`"
+                    >{{
+                      system.application_domain_name ||
+                      `Application domain ${system.application_domain_id}`
+                    }}</a
+                  >
+                  <span v-else>No Application Domain</span>
+                </dd>
+              </div>
+              <div>
+                <dt>Data Domain</dt>
+                <dd>
+                  <template v-if="system.data_domain_id == null">
+                    <!-- Shared sources resolve business ownership at catalog or individual Asset level. -->
+                    <strong>Shared data ownership</strong>
+                    <span v-if="!catalogueOnly" class="source-domain-guidance"
+                      >Assign Data Domains through catalog mappings or individual asset
+                      assignments.</span
+                    >
+                  </template>
+                  <template v-else>
+                    <a :href="`#domains/${system.data_domain_id}`">{{
+                      system.data_domain_name || `Data domain ${system.data_domain_id}`
+                    }}</a>
+                  </template>
+                </dd>
+              </div>
+              <div>
+                <dt>Application owner</dt>
+                <dd>
+                  <span v-if="ownerLoading" role="status">Loading owner...</span>
+                  <template v-else-if="ownerError">
+                    <span role="alert">{{ ownerError }}</span>
+                    <button
+                      type="button"
+                      class="source-system-type-toggle"
+                      @click="loadOwner(system.application_owner_id, revision)"
+                    >
+                      Retry
+                    </button>
+                  </template>
+                  <UserLink
+                    v-else
+                    :user-id="system.application_owner_id"
+                    :display-name="ownerName || 'Not assigned'"
+                  />
+                </dd>
+              </div>
+              <div>
+                <dt>Environment</dt>
+                <dd>
+                  <TableOfContextStatusBadge
+                    v-if="system.environment"
+                    :label="system.environment"
+                    tone="success"
+                  /><span v-else>—</span>
+                </dd>
+              </div>
+            </TableOfContextDetailFacts>
+            <a
+              v-if="canManage"
+              :href="'#' + sourceRoute(systemId, 'settings')"
+              class="source-dashboard-link"
+              @click.prevent="tab('settings')"
+            >
+              {{ manualSource ? 'Source settings' : 'Connection and scan configuration' }}
+              <ArrowRight :size="16" aria-hidden="true" />
+            </a>
+          </TableOfContextDetailCard>
+        </template>
+      </SourceSystemOverview>
+
+      <SourceDatabaseBrowser
+        :dataset-type="datasetType"
+        :field-type="fieldType"
+        v-else-if="activeTab === 'databases' || activeTab === 'catalogs'"
+        :key="activeTab"
+        :system-id="systemId"
+        :refresh-key="refreshKey"
+        :containers="containers"
+        :container-type="
+          activeTab === 'catalogs' ? 'catalog' : hasCatalogRoots ? 'schema' : 'database'
+        "
+        @refresh="load()"
+      />
+      <ManualAssetEditor
+        v-else-if="
+          activeTab === 'tables' &&
+          editingManualTables &&
+          manualSource &&
+          system.is_active &&
+          canManageAssets
+        "
+        :source-code="system.code"
+        @cancel="closeTableEditor()"
+        @saved="closeTableEditor"
+      />
+      <TableOfContextDetailCard
+        :title="
+          activeTab === 'tables'
+            ? datasetType === 'collection'
+              ? 'Collections and views'
+              : 'Tables and views'
+            : fieldType === 'field'
+              ? 'Fields'
+              : 'Columns'
+        "
+        class="source-card"
+        v-else-if="activeTab === 'tables' || activeTab === 'columns'"
+      >
+        <template #description><p>Persisted technical Assets for this source system.</p></template>
+        <template #actions
+          ><div class="source-header-buttons">
+            <button
+              v-if="activeTab === 'tables' && manualSource && system.is_active && canManageAssets"
+              ref="tableEditTrigger"
+              type="button"
+              class="button button-secondary"
+              @click="editingManualTables = true"
+            >
+              <Pencil :size="16" aria-hidden="true" /> Edit tables and views
+            </button>
+            <button
+              type="button"
+              class="source-icon-button"
+              aria-label="Refresh metadata"
+              @click="load()"
+            >
+              <RefreshCw :size="17" />
+            </button></div
+        ></template>
+        <SourceAssetBrowser
+          :dataset-type="datasetType"
+          :manually-maintained="manualSource"
+          :field-type="fieldType"
+          :key="activeTab"
+          :system-id="systemId"
+          :kind="activeTab === 'tables' ? datasetType : fieldType"
+          :containers="containers"
+          :refresh-key="refreshKey"
+          @select="selectedAsset = $event.id"
+        />
+        <SourceAssetDetails
+          v-if="selectedAsset"
+          :asset-id="selectedAsset"
+          @close="selectedAsset = null"
+        />
+      </TableOfContextDetailCard>
+      <SourceOperationHistory
+        :source-name="system?.name"
+        v-else-if="
+          activeTab === 'history' && !anonymousVisitor && (canInitiateScan || canManage) && !isSoda
+        "
+        :system-id="systemId"
+        :refresh-key="refreshKey"
+        :settings-available="canManage"
+        @settings="edit"
+      />
+      <SourceSystemRecords
+        :quality="isSoda"
+        :dataset-type="datasetType"
+        :field-type="fieldType"
+        :scope-notice="system?.connector_configuration?.discovery_notice"
+        v-else-if="activeTab === 'relationships' || activeTab === 'history'"
+        :key="activeTab"
+        :system-id="systemId"
+        :kind="activeTab"
+        :live-run="run"
+        :refresh-key="refreshKey"
+        @asset="selectedAsset = $event"
+      />
+      <TableOfContextDetailCard
+        title="Settings"
+        class="source-settings-page"
+        v-else-if="activeTab === 'settings' || (configurationOnly && activeTab === 'overview')"
+      >
+        <template #actions
+          ><button
+            v-if="canManage"
+            type="button"
+            class="button button-secondary secondary-button"
+            @click="edit"
+          >
+            <Pencil :size="14" /> Edit source system
+          </button></template
+        >
+        <p v-if="isSoda" class="source-muted" role="note">
+          Quality scans retain only checks and latest evaluations that match existing eligible
+          Tables, Views or Columns in the saved catalog mappings. They never create physical Assets.
+          Unmapped scopes are excluded; scan history records aggregate counts only.
+        </p>
+        <div class="source-settings-grid">
+          <SourceSettingsCard
+            title="General information"
+            :source-name="system.name"
+            :rows="[
+              { label: 'Type', value: sourceTypeName },
+              { label: 'Environment', value: system.environment || '—' },
+            ]"
+          >
+            <template #icon><Server :size="18" aria-hidden="true" /></template>
+            <TableOfContextDetailFacts layout="rows" class="source-properties source-settings">
+              <div>
+                <dt>Name</dt>
+                <dd>{{ system.name }}</dd>
+              </div>
+              <div>
+                <dt>Code</dt>
+                <dd>{{ system.code }}</dd>
+              </div>
+              <div>
+                <dt>Type</dt>
+                <dd>{{ sourceTypeName }}</dd>
+              </div>
+              <div>
+                <dt>Environment</dt>
+                <dd>{{ system.environment || '—' }}</dd>
+              </div>
+              <div>
+                <dt>Description</dt>
+                <dd>{{ system.description || '—' }}</dd>
+              </div>
+              <div>
+                <dt>Source enabled</dt>
+                <dd>{{ system.is_active ? 'Yes' : 'No' }}</dd>
+              </div>
+              <div>
+                <dt>Data Domain</dt>
+                <dd>
+                  <template v-if="system.data_domain_id == null">
+                    <strong>Shared data ownership</strong>
+                    <span class="source-domain-guidance"
+                      >Assign Data Domains through catalog mappings or individual asset
+                      assignments.</span
+                    >
+                  </template>
+                  <template v-else>{{
+                    system.data_domain_name || `Data Domain ${system.data_domain_id}`
+                  }}</template>
+                </dd>
+              </div>
+              <div>
+                <dt>Application Domain</dt>
+                <dd>
+                  {{
+                    system.application_domain_name ||
+                    (system.application_domain_id == null
+                      ? 'Not assigned'
+                      : `Application Domain ${system.application_domain_id}`)
+                  }}
+                </dd>
+              </div>
+              <div>
+                <dt>Application owner</dt>
+                <dd>
+                  <span v-if="ownerLoading" role="status">Loading owner...</span>
+                  <span v-else-if="ownerError" role="alert"
+                    >{{ ownerError }}
+                    <button
+                      type="button"
+                      class="source-system-type-toggle"
+                      @click="loadOwner(system.application_owner_id, revision)"
+                    >
+                      Retry
+                    </button>
+                  </span>
+                  <UserLink
+                    v-else
+                    :user-id="system.application_owner_id"
+                    :display-name="ownerName || 'Not assigned'"
+                  />
+                </dd>
+              </div>
+              <div>
+                <dt>External URL</dt>
+                <dd>{{ system.external_url || 'Not set' }}</dd>
+              </div>
+              <div>
+                <dt>Created</dt>
+                <dd>
+                  <time :datetime="system.created_at">{{ date(system.created_at) }}</time>
+                </dd>
+              </div>
+              <div>
+                <dt>Updated</dt>
+                <dd>
+                  <time :datetime="system.updated_at">{{ date(system.updated_at) }}</time>
+                </dd>
+              </div>
+            </TableOfContextDetailFacts>
+          </SourceSettingsCard>
+          <template v-if="canManage && !settingsError && !manualSource">
+            <SourceSettingsCard
+              title="Connection"
+              :source-name="system.name"
+              :empty-message="connection ? undefined : 'Connection is not configured.'"
+              :rows="
+                connection
+                  ? [
+                      { label: 'Connection health', value: healthLabel },
+                      {
+                        label: connection.connector_type === 'odbc' ? 'Data source name' : 'Host',
+                        value:
+                          connection.connector_type === 'odbc' || !connection.port
+                            ? connection.host
+                            : `${connection.host}:${connection.port}`,
+                      },
+                    ]
+                  : []
+              "
+            >
+              <template #icon><Link2 :size="18" aria-hidden="true" /></template>
+              <p v-if="!connection" class="source-muted">Connection is not configured.</p>
+              <TableOfContextDetailFacts
+                layout="rows"
+                v-else
+                class="source-properties source-settings"
+              >
+                <div>
+                  <dt>
+                    {{
+                      connection.connector_type === 'odbc' ? 'ODBC data source name (DSN)' : 'Host'
+                    }}
+                  </dt>
+                  <dd>{{ connection.host }}</dd>
+                </div>
+                <template v-if="connection.connector_type !== 'odbc'">
+                  <div>
+                    <dt>Port</dt>
+                    <dd>{{ connection.port }}</dd>
+                  </div>
+                </template>
+                <template
+                  v-if="
+                    connection.connector_type !== 'odbc' &&
+                    system.connector_configuration?.flow === 'database'
+                  "
+                >
+                  <div>
+                    <dt>{{ system.connector_configuration?.database_label || 'Database name' }}</dt>
+                    <dd>
+                      {{
+                        connection.database_name ||
+                        (system.connector_configuration?.database_required
+                          ? 'Not set'
+                          : hasCatalogRoots
+                            ? 'All accessible catalogs'
+                            : 'All accessible non-system databases')
+                      }}
+                    </dd>
+                  </div>
+                </template>
+                <div>
+                  <dt>Authentication</dt>
+                  <dd>{{ authenticationLabel }}</dd>
+                </div>
+                <template
+                  v-if="
+                    !anonymousConnection &&
+                    system.connector_configuration?.credential_kind !== 'token'
+                  "
+                >
+                  <div>
+                    <dt>
+                      {{
+                        system.connector_configuration?.code === 'soda' ? 'API Key ID' : 'Username'
+                      }}
+                    </dt>
+                    <dd>
+                      {{
+                        system.connector_configuration?.code === 'soda' &&
+                        connection.username === 'token'
+                          ? 'Stored with legacy credential'
+                          : connection.username || '—'
+                      }}
+                    </dd>
+                  </div>
+                </template>
+                <div>
+                  <dt>Credentials</dt>
+                  <dd>
+                    {{
+                      anonymousConnection
+                        ? 'Not required'
+                        : connection.credentials_configured
+                          ? 'Configured (stored securely)'
+                          : 'Not configured'
+                    }}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Credential version</dt>
+                  <dd>{{ connection.credential_version }}</dd>
+                </div>
+                <template v-if="sodaMapping?.target_connections?.length">
+                  <div>
+                    <dt>Dataset mapping target</dt>
+                    <dd>
+                      <a :href="'#' + sourceRoute(system.id, 'catalog-mapping')">
+                        {{ sodaMapping.target_connections.length }} Unity Catalog connections
+                      </a>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Soda datasource selections</dt>
+                    <dd>{{ sodaMapping.datasource_ids?.length ?? 0 }} (stored by UUID)</dd>
+                  </div>
+                  <div>
+                    <dt>Mapping behavior</dt>
+                    <dd>Exact relative path; configuration and read-only validation only</dd>
+                  </div>
+                </template>
+                <div>
+                  <dt>Connection health</dt>
+                  <dd>{{ healthLabel }}</dd>
+                </div>
+                <div>
+                  <dt>Connection enabled</dt>
+                  <dd>{{ connection.is_enabled ? 'Yes' : 'No' }}</dd>
+                </div>
+                <template
+                  v-if="system.connector_configuration?.ssl_modes?.length || connection.ssl_mode"
+                >
+                  <div>
+                    <dt>SSL mode</dt>
+                    <dd>
+                      {{
+                        connection.ssl_mode ||
+                        system.connector_configuration?.default_ssl_mode ||
+                        'Connector default'
+                      }}
+                    </dd>
+                  </div>
+                </template>
+                <div>
+                  <dt>Last connection test</dt>
+                  <dd>
+                    <time
+                      v-if="connection.last_connection_test_at"
+                      :datetime="connection.last_connection_test_at"
+                      >{{ date(connection.last_connection_test_at) }}</time
+                    ><template v-else>{{ date(connection.last_connection_test_at) }}</template>
+                  </dd>
+                </div>
+                <div>
+                  <dt>Last test status</dt>
+                  <dd>{{ connection.last_connection_test_status || 'Not tested' }}</dd>
+                </div>
+                <div>
+                  <dt>Last test message</dt>
+                  <dd>{{ connection.last_connection_test_message || '—' }}</dd>
+                </div>
+                <div>
+                  <dt>Updated</dt>
+                  <dd>
+                    <time :datetime="connection.updated_at">{{ date(connection.updated_at) }}</time>
+                  </dd>
+                </div>
+              </TableOfContextDetailFacts>
+              <section
+                v-if="connection && connectorSettings.length"
+                class="source-settings-section"
+                aria-labelledby="source-settings-options"
+              >
+                <h3 id="source-settings-options">Connector options</h3>
+                <TableOfContextDetailFacts layout="rows" class="source-properties source-settings">
+                  <template v-for="field in connectorSettings" :key="field.key">
+                    <div>
+                      <dt>{{ field.label }}</dt>
+                      <dd>{{ field.value }}</dd>
+                    </div>
+                  </template>
+                </TableOfContextDetailFacts>
+              </section>
+            </SourceSettingsCard>
+            <SourceSettingsCard
+              v-if="!configurationOnly || isSoda"
+              title="Automatic scanning"
+              :source-name="system.name"
+              :empty-message="schedule ? undefined : 'Automatic scanning is not configured.'"
+              :rows="
+                schedule
+                  ? [
+                      {
+                        label: 'Schedule',
+                        value: schedule.is_enabled ? 'Schedule on' : 'Schedule off',
+                      },
+                      {
+                        label: schedule.cron_expression ? 'Cron schedule' : 'Polling interval',
+                        value:
+                          schedule.cron_expression ||
+                          (schedule.interval_minutes
+                            ? `${schedule.interval_minutes} minutes`
+                            : 'Not set'),
+                      },
+                    ]
+                  : []
+              "
+            >
+              <template #icon><CalendarDays :size="18" aria-hidden="true" /></template>
+              <p v-if="!schedule" class="source-muted">Automatic scanning is not configured.</p>
+              <TableOfContextDetailFacts
+                layout="rows"
+                v-else
+                class="source-properties source-settings"
+              >
+                <div>
+                  <dt>Schedule enabled</dt>
+                  <dd>{{ schedule.is_enabled ? 'Yes' : 'No' }}</dd>
+                </div>
+                <div>
+                  <dt>Polling interval</dt>
+                  <dd>
+                    {{
+                      schedule.interval_minutes ? `${schedule.interval_minutes} minutes` : 'Not set'
+                    }}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Cron schedule</dt>
+                  <dd>{{ schedule.cron_expression || 'Not set' }}</dd>
+                </div>
+                <div>
+                  <dt>Timezone</dt>
+                  <dd>{{ schedule.timezone || '—' }}</dd>
+                </div>
+                <div>
+                  <dt>Next scheduled scan</dt>
+                  <dd>
+                    <time v-if="schedule.next_run_at" :datetime="schedule.next_run_at">{{
+                      date(schedule.next_run_at)
+                    }}</time
+                    ><template v-else>{{ date(schedule.next_run_at) }}</template>
+                  </dd>
+                </div>
+                <div>
+                  <dt>Last scan enqueued</dt>
+                  <dd>
+                    <time v-if="schedule.last_enqueued_at" :datetime="schedule.last_enqueued_at">{{
+                      date(schedule.last_enqueued_at)
+                    }}</time
+                    ><template v-else>{{ date(schedule.last_enqueued_at) }}</template>
+                  </dd>
+                </div>
+                <div>
+                  <dt>Updated</dt>
+                  <dd>
+                    <time :datetime="schedule.updated_at">{{ date(schedule.updated_at) }}</time>
+                  </dd>
+                </div>
+              </TableOfContextDetailFacts>
+            </SourceSettingsCard>
+          </template>
+        </div>
+        <template v-if="canManage && !settingsError && !manualSource">
+          <SourceLineageAdapter
+            v-if="!configurationOnly && connection?.connector_type === 'unity_catalog'"
+            :system-id="systemId"
+            :declared-enabled="!!lineage?.import_lineage"
+            :runtime-enabled="connectionOptions.get('import_runtime_lineage') === true"
+            :configuration-ready="!lineageLoading && !lineageError && !!lineage && !!connection"
+            :configuration-error="lineageError"
+            @retry="loadLineage(revision)"
+            @configure="edit"
+          />
+          <TableOfContextDetailCard
+            title="Lineage"
+            class="source-lineage-settings"
+            title-id="source-settings-lineage"
+            v-if="!configurationOnly && connection?.connector_type !== 'unity_catalog'"
+            :heading-level="3"
+          >
+            <p v-if="lineageLoading" role="status">Loading lineage settings...</p>
+            <p v-else-if="lineageError" class="source-error" role="alert">
+              {{ lineageError }}
+              <button type="button" class="secondary-button" @click="loadLineage(revision)">
+                Retry
+              </button>
+            </p>
+            <TableOfContextDetailFacts
+              layout="rows"
+              v-else-if="lineage"
+              class="source-properties source-settings"
+            >
+              <div>
+                <dt>Import lineage</dt>
+                <dd>{{ lineage.import_lineage ? 'Yes' : 'No' }}</dd>
+              </div>
+              <div>
+                <dt>Provider</dt>
+                <dd>{{ lineage.provider === 'fixture_file' ? 'Fixture file' : 'Native' }}</dd>
+              </div>
+              <div>
+                <dt>Native lineage supported</dt>
+                <dd>{{ lineage.capability.supported ? 'Yes' : 'No' }}</dd>
+              </div>
+              <div>
+                <dt>Capability</dt>
+                <dd>{{ lineage.capability.reason || lineage.capability.label || '—' }}</dd>
+              </div>
+              <template v-if="lineage.fixture">
+                <div>
+                  <dt>Fixture provider</dt>
+                  <dd>{{ lineage.fixture.provider_id }}</dd>
+                </div>
+                <div>
+                  <dt>Fixture observations</dt>
+                  <dd>{{ lineage.fixture.observations.length }}</dd>
+                </div>
+                <div>
+                  <dt>Fixture complete</dt>
+                  <dd>{{ lineage.fixture.complete ? 'Yes' : 'No' }}</dd>
+                </div>
+              </template>
+            </TableOfContextDetailFacts>
+          </TableOfContextDetailCard>
+        </template>
+        <p v-else-if="!canManage" class="source-muted">
+          Connection, scan and lineage settings are only available to administrators.
+        </p>
+        <SourceSqlWarehouse
+          v-if="
+            canManage &&
+            connection?.connector_type === 'unity_catalog' &&
+            /\.(databricks\.com|azuredatabricks\.net|databricks\.us|azuredatabricks\.us)$/i.test(
+              connection.host,
+            )
+          "
+          :system-id="systemId"
+          :enabled="connectionOptions.get('sql_enrichment_enabled') === true"
+        />
+        <TableOfContextDetailCard
+          title="Published scan policy"
+          aria-label="Published scan policy"
+          v-if="publishedPolicy"
+          :heading-level="3"
+        >
+          <p>
+            <strong>Version {{ publishedPolicy.version }} · Published</strong> · policy #{{
+              publishedPolicy.id
+            }}
+          </p>
+          <p>
+            Default:
+            {{
+              publishedPolicy.default_scan_action === 'exclude'
+                ? 'Exclude unless explicitly included'
+                : 'Include unless excluded'
+            }}
+            · {{ publishedPolicy.scope_rules.length }} scope rules ·
+            {{ publishedPolicy.domain_rules.length }} domain mappings
+          </p>
+          <details>
+            <summary>
+              View published rules ({{
+                publishedPolicy.scope_rules.length + publishedPolicy.domain_rules.length
+              }})
+            </summary>
+            <ul>
+              <li
+                v-for="rule in [...publishedPolicy.scope_rules, ...publishedPolicy.domain_rules]"
+                :key="rule.name + '-' + rule.id"
+              >
+                {{ rule.name }} · {{ rule.kind }} · {{ rule.match }} “{{ rule.pattern }}” ·
+                {{ rule.action }}{{ rule.enabled ? '' : ' · Disabled' }}
+              </li>
+            </ul>
+          </details>
+        </TableOfContextDetailCard>
+        <p v-if="policyReadError" class="source-error" role="alert">{{ policyReadError }}</p>
+      </TableOfContextDetailCard>
+      <SourceAssetDetails
+        v-if="selectedAsset && activeTab === 'relationships'"
+        :asset-id="selectedAsset"
+        @close="selectedAsset = null"
+      />
+    </template>
+  </TableOfContextPage>
+</template>
+
+<style scoped src="../shared/editor-form.css"></style>

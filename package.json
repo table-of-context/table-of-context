@@ -1,0 +1,31 @@
+{
+  "name": "table-of-context",
+  "description": "Table of Context development workspace",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "setup": "bash scripts/first-install.sh --setup-only",
+    "dev": "bash scripts/first-install.sh --run-only",
+    "dev:frontend": "npm --prefix client run dev -- --host 127.0.0.1 --strictPort",
+    "dev:backend": "bash scripts/first-install.sh --backend-only",
+    "db:start": "bash scripts/local.sh start",
+    "db:stop": "bash scripts/local.sh stop",
+    "db:migrate": "bash scripts/first-install.sh --migrate-only",
+    "db:seed": "bash scripts/first-install.sh --seed-only",
+    "demo": "bash scripts/local.sh demo",
+    "test": "npm --prefix client test && bash scripts/local.sh test --plan full",
+    "test:backend": "bash scripts/local.sh test",
+    "lint": "npm --prefix client run lint && npm --prefix client run lint:css && cd server && uv run --no-sync ruff check . && uv run --no-sync ruff format --check .",
+    "build": "npm --prefix client run build",
+    "check": "npm run lint && npm --prefix client run format:check && npm --prefix client run check:design && npm --prefix client run type-check && cd server && uv run --no-sync pyright",
+    "test:fast": "npm --prefix client test -- src/services/applicationPermissionSelection.test.ts && bash scripts/local.sh test --plan fast tests/data_use_contracts/test_duc_generation.py",
+    "test:changed": "node scripts/test-changed.mjs",
+    "test:unit": "npm --prefix client test && bash scripts/local.sh test --plan unit",
+    "test:integration": "bash scripts/local.sh test --plan integration",
+    "test:seeds": "bash scripts/local.sh test --plan seeds",
+    "test:slow": "bash scripts/local.sh test --plan slow",
+    "test:e2e": "bash scripts/local.sh test --browser test:e2e",
+    "test:visual": "bash scripts/local.sh test --browser test:visual",
+    "test:full": "python3 -m unittest discover -s scripts/tests && npm test && npm run test:e2e"
+  }
+}

@@ -1,0 +1,80 @@
+/* Keep choices aligned with text fields, including editors with a local density override. */
+.glossary-form-grid,
+.glossary-form-field {
+  --form-select-height: var(--form-control-height);
+}
+.glossary-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-4) var(--space-5);
+}
+.glossary-form-field {
+  display: grid;
+  min-width: 0;
+  align-content: start;
+  gap: var(--space-2);
+}
+.glossary-form-field--full {
+  grid-column: 1 / -1;
+}
+.glossary-form-field--half {
+  grid-column: span 1;
+}
+.glossary-form-field label {
+  color: var(--fg-primary);
+  font-size: var(--font-size-small);
+  font-weight: var(--font-weight-semibold);
+}
+.glossary-form-field label span {
+  color: var(--link-color);
+}
+.glossary-form-control {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  min-height: var(--form-control-height);
+  padding-inline: var(--space-3);
+  border: var(--border-width) solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  color: var(--fg-primary);
+  font: inherit;
+  font-size: var(--font-size-control);
+}
+.glossary-form-control:focus-visible {
+  border-color: var(--focus-ring);
+  outline: var(--focus-width) solid var(--focus-ring);
+  outline-offset: var(--focus-offset);
+}
+.glossary-form-control--textarea {
+  min-height: var(--form-textarea-height);
+  padding-block: var(--space-3);
+  line-height: var(--line-height-body);
+  resize: vertical;
+}
+
+/* Pilot editors pair a visible label with the same feedback rhythm for native and searchable fields. */
+.editor-fields .glossary-form-field label span {
+  color: var(--status-danger);
+}
+.editor-fields .glossary-form-control[aria-invalid='true'] {
+  border-color: var(--status-danger);
+}
+.editor-field-help,
+.editor-field-error {
+  margin: 0;
+  font-size: var(--font-size-caption);
+  line-height: var(--line-height-body);
+  overflow-wrap: anywhere;
+}
+.editor-field-help {
+  color: var(--fg-secondary);
+}
+.editor-field-error {
+  color: var(--status-danger);
+}
+@media (max-width: 700px) {
+  .glossary-form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

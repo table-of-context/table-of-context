@@ -1,0 +1,60 @@
+/* Apply these roles only to plain card content. Tables, badges and authored markup own their styles. */
+.detail-card__prose {
+  margin: 0;
+  color: var(--fg-secondary);
+  font-size: var(--font-size-body);
+  font-weight: normal;
+  line-height: var(--line-height-body);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Compact collections share a reading edge even when a name spans multiple lines. */
+.detail-card__list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--font-size-small);
+  line-height: var(--line-height-body);
+  overflow-wrap: anywhere;
+}
+.detail-card__list--divided > li + li {
+  padding-block-start: var(--space-2);
+  border-block-start: var(--border-width) solid var(--border-subtle);
+}
+.detail-card__item-title {
+  font-size: var(--font-size-small);
+  font-weight: var(--font-weight-semibold);
+  line-height: var(--line-height-body);
+  overflow-wrap: anywhere;
+}
+.detail-card__excerpt {
+  display: block;
+  margin: var(--space-1) 0 0;
+  color: var(--fg-secondary);
+  font-size: var(--font-size-caption);
+  font-weight: normal;
+  line-height: var(--line-height-body);
+  overflow-wrap: anywhere;
+}
+
+/* Related destinations keep the same emphasis for links and buttons that select a page tab. */
+.detail-card__link {
+  color: var(--link-color);
+  font-size: var(--font-size-small);
+  font-weight: var(--font-weight-semibold);
+  line-height: var(--line-height-body);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+.detail-card__link:hover {
+  color: var(--link-hover);
+  text-decoration: underline;
+}
+.detail-card__link:focus-visible {
+  outline: var(--focus-width) solid var(--focus-ring);
+  outline-offset: var(--focus-offset);
+}

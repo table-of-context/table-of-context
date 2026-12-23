@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Table of Context detail card regression</title>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module">
+      import { createApp } from 'vue'
+      import '../../src/styles/main.css'
+      import '../../src/App.vue'
+      import DetailCards from './DetailCards.vue'
+
+      // Exercise shared controls and typography under the application's normal base styles.
+      createApp(DetailCards).mount('#app')
+    </script>
+  </body>
+</html>

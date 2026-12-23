@@ -1,0 +1,374 @@
+name: Table of Context CI
+
+# Every pull request gets a check GitHub can require, including documentation-only changes.
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '17 2 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: table-of-context-ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  ENV: test
+  PYTHON_DOTENV_DISABLED: "1"
+  DB_HOST: 127.0.0.1
+  DB_PORT: "5432"
+  DB_USER: postgres
+  DB_PASSWORD: ci-only
+  AUTH_MODE: local
+  OIDC_ENABLED: "false"
+  OPENAI_API_KEY: ""
+  EMBEDDING_MODEL_DOWNLOAD_ENABLED: "false"
+  EMBEDDING_MODEL_DOWNLOAD_ON_STARTUP: "false"
+  EMBEDDING_MODEL_LOAD_ON_STARTUP: "false"
+  EMBEDDING_MODEL_LOCAL_FILES_ONLY: "true"
+
+jobs:
+  concurrency-selection:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    outputs:
+      required: ${{ steps.select.outputs.required }}
+    steps:
+      - name: Require concurrency checks for manual validation
+        id: select
+        run: echo "required=true" >> "$GITHUB_OUTPUT"
+
+  required-concurrency:
+    needs: concurrency-selection
+    if: ${{ needs.concurrency-selection.outputs.required == 'true' }}
+    uses: ./.github/workflows/postgresql-concurrency.yml
+
+  concurrency-receipt:
+    name: Required concurrency receipt
+    needs: [concurrency-selection, required-concurrency]
+    if: ${{ always() && github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Reject absent, skipped or failed required execution
+        env:
+          SELECTION_RESULT: ${{ needs.concurrency-selection.result }}
+          CONCURRENCY_REQUIRED: ${{ needs.concurrency-selection.outputs.required }}
+          CONCURRENCY_RESULT: ${{ needs.required-concurrency.result }}
+          CONCURRENCY_VERIFIED: ${{ needs.required-concurrency.outputs.verified }}
+        working-directory: server
+        run: python -m scripts.ci_concurrency_policy receipt
+
+  test-plan:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Put changed backend modules first
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          mkdir -p test-results/performance
+          git diff --name-only -z "$BASE" HEAD -- server > test-results/performance/changed.paths
+      - uses: actions/cache/restore@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+        with:
+          path: test-results/performance/history.json
+          key: test-durations-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: test-durations-v1-
+      - run: |
+          mkdir -p test-results/performance
+          touch test-results/performance/changed.paths
+          test -s test-results/performance/history.json || echo '{}' > test-results/performance/history.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: test-plan
+          path: |
+            test-results/performance/history.json
+            test-results/performance/changed.paths
+          overwrite: true
+          if-no-files-found: error
+
+  backend-tests:
+    needs: test-plan
+    name: Backend (${{ matrix.shard }})
+    runs-on: ubuntu-24.04
+    # One disposable service per shard. All workers consume the same frozen timing file.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    timeout-minutes: 180
+    defaults:
+      run:
+        working-directory: server
+    services:
+      postgres:
+        image: postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
+        env:
+          POSTGRES_PASSWORD: ci-only
+          POSTGRES_DB: catalog_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=10s --health-timeout=5s --health-retries=5
+    env:
+      DB_NAME: catalog_test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Check the tracked source export
+        if: matrix.shard == 0
+        working-directory: .
+        run: |
+          python -m unittest discover -s scripts/tests
+          mkdir -p test-results/source-export-check
+          git archive HEAD | tar -xf - -C test-results/source-export-check
+          python scripts/check-source-export.py test-results/source-export-check
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked --group dev
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+      - run: npm ci
+        working-directory: client
+      - run: uv run --no-sync ruff check .
+        if: matrix.shard == 0
+      - run: uv run --no-sync ruff format --check .
+        if: matrix.shard == 0
+      - run: uv run --no-sync pyright
+        if: matrix.shard == 0
+        env:
+          # Pyright uses Node 24 and checks the full application and test suite.
+          NODE_OPTIONS: --max-old-space-size=4096
+      - name: Generate the disposable test encryption key
+        run: |
+          key=$(openssl rand -base64 32 | tr '/+' '_-')
+          echo "::add-mask::$key"
+          printf 'ENCRYPTION_KEY=%s\n' "$key" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: test-plan
+          path: test-results/performance
+      - name: Run the complete pytest partition
+        run: >-
+          uv run --no-sync python -m pytest -c pyproject.toml -p scripts.test_plan
+          --toc-workers ${{ strategy.job-total }} --toc-index ${{ matrix.shard }}
+          --durations=25 --junitxml=../test-results/performance/backend/pytest-${{ matrix.shard }}.xml
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: backend-times-${{ matrix.shard }}
+          path: test-results/performance/backend/
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
+
+  backend:
+    name: Verify full backend coverage
+    needs: backend-tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: test-plan
+          path: test-results/performance
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: backend-times-*
+          merge-multiple: true
+          path: test-results/performance/backend
+      - run: python server/scripts/test_timings.py 8
+      - uses: actions/cache/save@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          path: test-results/performance/history.json
+          key: test-durations-v1-${{ github.run_id }}-${{ github.run_attempt }}
+
+  backend-release-receipt:
+    name: Backend release receipt
+    needs: [backend, concurrency-receipt]
+    if: ${{ always() && github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require successful integration and concurrency checks
+        env:
+          BACKEND_RESULT: ${{ needs.backend.result }}
+          CONCURRENCY_RESULT: ${{ needs.concurrency-receipt.result }}
+        run: |
+          if [[ "$BACKEND_RESULT" != success || "$CONCURRENCY_RESULT" != success ]]; then
+            echo "Backend checks: $BACKEND_RESULT. Concurrency receipt: $CONCURRENCY_RESULT."
+            exit 1
+          fi
+
+  client-checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: client
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Pushes may contain multiple commits. Compare the whole change with the previous main tip.
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+      - run: npm ci
+      - uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+        with:
+          path: test-results/performance/client
+          key: client-checks-v1-${{ hashFiles('client/package-lock.json', 'client/tsconfig.json', 'client/eslint.config.js') }}-${{ github.sha }}
+          restore-keys: client-checks-v1-${{ hashFiles('client/package-lock.json', 'client/tsconfig.json', 'client/eslint.config.js') }}-
+      - run: npm run lint
+      - run: npm run lint:css
+      - name: Review new design candidates and enforce shared component ownership
+        env:
+          DESIGN_BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'HEAD^' }}
+        run: npm run check:design
+      - run: npm run format:check
+      - run: npm run test
+      # build runs the incremental Vue type check once before bundling.
+      - run: npm run build
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+      - name: Collect unfiltered browser inventory
+        env:
+          PLAYWRIGHT_JSON_OUTPUT_FILE: ../test-results/performance/inventory.json
+        run: node_modules/.bin/playwright test --list --reporter=json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: browser-inventory
+          path: test-results/performance/inventory.json
+          overwrite: true
+          if-no-files-found: error
+      - name: Prepare locked Chromium and isolated accessibility tooling
+        run: |
+          node_modules/.bin/playwright install --with-deps chromium
+          npm install --prefix ../test-results/frontend-ux/tools --no-save --ignore-scripts --no-audit --no-fund axe-core@4.14.1
+      - name: Check fixture workflows, keyboard access and visual parity
+        env:
+          AXE_CORE_PATH: ../test-results/frontend-ux/tools/node_modules/axe-core/axe.min.js
+        run: npm run test:ux-gate
+
+  browser:
+    name: Chromium (${{ matrix.shard }}/4)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    defaults:
+      run:
+        working-directory: server
+    services:
+      postgres:
+        image: postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
+        env:
+          POSTGRES_PASSWORD: ci-only
+          POSTGRES_DB: catalog_browser_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=10s --health-timeout=5s --health-retries=5
+    env:
+      DB_NAME: catalog_browser_test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked --group dev
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+      - run: npm ci
+        working-directory: client
+      - name: Generate the disposable test encryption key
+        run: |
+          key=$(openssl rand -base64 32 | tr '/+' '_-')
+          echo "::add-mask::$key"
+          printf 'ENCRYPTION_KEY=%s\n' "$key" >> "$GITHUB_ENV"
+      - name: Install Chromium
+        working-directory: client
+        run: node_modules/.bin/playwright install --with-deps chromium
+      - name: Run full browser partition
+        run: uv run --no-sync python -m scripts.browser_tests test:e2e --shard=${{ matrix.shard }}/${{ strategy.job-total }}
+      - name: Gather Playwright timing report
+        if: always()
+        working-directory: test-results/performance
+        run: cp browser/*/results.json browser-${{ matrix.shard }}.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: browser-times-${{ matrix.shard }}
+          path: test-results/performance/browser-${{ matrix.shard }}.json
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
+
+  client:
+    name: Verify client checks and browser suite
+    needs: [client-checks, browser]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: browser-*
+          merge-multiple: true
+          path: test-results/performance
+      - run: python3 scripts/browser_coverage.py 4
+
+  application-checks:
+    name: Required application checks
+    needs: [backend, client]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require successful backend and client checks
+        env:
+          BACKEND_RESULT: ${{ needs.backend.result }}
+          CLIENT_RESULT: ${{ needs.client.result }}
+        run: |
+          if [[ "$BACKEND_RESULT" != success || "$CLIENT_RESULT" != success ]]; then
+            echo "Backend checks: $BACKEND_RESULT. Client checks: $CLIENT_RESULT."
+            exit 1
+          fi

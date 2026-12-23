@@ -1,0 +1,50 @@
+/* Shared density for scrollable inventories and tables that reflow to labelled rows. */
+.table-of-context-table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+  font-size: var(--font-size-caption);
+  line-height: var(--line-height-body);
+}
+/* Distinguish column headings without tinting row groups or overriding individual cells. */
+.table-of-context-table > thead {
+  background: var(--bg-canvas);
+}
+.table-of-context-table :where(th, td) {
+  padding: var(--space-3) var(--space-4);
+  border-bottom: var(--border-width) solid var(--border-subtle);
+  overflow-wrap: anywhere;
+  vertical-align: middle;
+}
+.table-of-context-table thead th {
+  height: 54px;
+  color: var(--fg-secondary);
+  font-size: var(--font-size-badge);
+  font-weight: var(--font-weight-semibold);
+}
+.table-of-context-table tbody tr {
+  transition: background-color var(--motion);
+}
+.table-of-context-table tbody tr:hover {
+  background: var(--bg-subtle);
+}
+.table-of-context-table tbody tr:last-child > :is(th, td) {
+  border-bottom: 0;
+}
+.table-of-context-table--compact thead th {
+  height: 50px;
+}
+.table-of-context-table--compact :where(th, td) {
+  padding-block: var(--space-2);
+}
+
+/* Keep full-sized controls within a compact row without shrinking the interaction target. */
+.table-of-context-table--compact .table-of-context-table-control {
+  padding-block: var(--space-1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .table-of-context-table tbody tr {
+    transition-duration: 0.01ms;
+  }
+}

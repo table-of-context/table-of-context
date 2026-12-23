@@ -1,0 +1,5 @@
+# Only host development needs a published database port.
+services:
+  db:
+    ports:
+      - "127.0.0.1:${TOC_DB_PORT:-55433}:5432"

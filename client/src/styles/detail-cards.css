@@ -1,0 +1,41 @@
+/* Header actions follow the quality details link, including action buttons with the same visual role. */
+.table-of-context-detail-cards
+  :is(
+    .detail-card__actions > .asset-detail-inline-link,
+    .detail-card__actions > .classification-link,
+    .data-quality-card__link,
+    .detail-card__actions > .comment-button
+  ) {
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--link-color);
+  font-size: var(--font-size-caption);
+  font-weight: normal;
+  line-height: var(--line-height-body);
+  text-decoration: none;
+  white-space: nowrap;
+}
+.table-of-context-detail-cards
+  :is(
+    .detail-card__actions > .asset-detail-inline-link,
+    .detail-card__actions > .classification-link,
+    .data-quality-card__link,
+    .detail-card__actions > .comment-button
+  ):hover:not(:disabled) {
+  background: none;
+  color: var(--link-color);
+  text-decoration: underline;
+}
+.table-of-context-detail-cards
+  :is(
+    .detail-card__actions > .asset-detail-inline-link,
+    .detail-card__actions > .classification-link,
+    .data-quality-card__link,
+    .detail-card__actions > .comment-button
+  ):focus-visible {
+  outline: var(--focus-width) solid var(--focus-ring);
+  outline-offset: var(--focus-offset);
+}
