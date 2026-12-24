@@ -24,7 +24,7 @@ dependencies = [
 	"pydantic>=2.10",
 	"python-multipart>=0.0.20",
 	"python-dotenv>=1.0",
-	"pyyaml>=6,<7",
+	"pyyaml>=6.0.5,<7",
 	"qdrant-client==1.20.0",
 	"rdflib>=7.1",
 	"referencing>=0.37,<1",
@@ -61,7 +61,7 @@ dev = [
 	"httpx>=0.28",
 	"pytest>=8.3",
 	"pyright>=1.1.400",
-	"ruff>=0.9",
+	"ruff>=0.17.8",
 ]
 
 [tool.ruff]

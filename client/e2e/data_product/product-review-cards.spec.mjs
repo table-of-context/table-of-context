@@ -74,6 +74,14 @@ test('Review cards preserve their reading edges, disclosures and history', async
     await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
     for (const width of [1440, 1920, 768, 390]) {
       await page.setViewportSize({ width, height: width === 1920 ? 1080 : 900 })
+      // Wait for the navigation to move excess links into More at the new viewport width.
+      await page.waitForFunction(() => {
+        const nav = document.querySelector('[data-navbar-ready]')
+        return (
+          nav?.dataset.navbarReady === 'true' &&
+          Number(nav.dataset.navbarWidth) === nav.getBoundingClientRect().width
+        )
+      })
       await expectDetailCards(cards, 4, theme + ' review ' + width)
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(
         width,
