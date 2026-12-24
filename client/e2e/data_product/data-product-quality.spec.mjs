@@ -2,6 +2,9 @@ import { privateAccessMode } from '../fixtures/browser.mjs'
 import { legacyProductPublicationDetail } from '../fixtures/data-products.mjs'
 import { test, expect } from '@playwright/test'
 
+// Render check times in the same time zone as the quality dialog screenshot.
+test.use({ timezoneId: 'Europe/Amsterdam' })
+
 const user = {
   id: 7,
   username: 'alex',

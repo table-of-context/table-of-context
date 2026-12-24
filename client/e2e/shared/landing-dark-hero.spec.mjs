@@ -240,6 +240,7 @@ test('Discover retains the city leaf and adapts its shading across appearances',
 
   // Returning to daylight restores its original badge, photograph and fold colors.
   await page.emulateMedia({ colorScheme: 'light' })
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'light')
   await expect(photo).toHaveAttribute('href', cityPhoto)
   expect(await appearance()).toEqual(daylight)
 })
