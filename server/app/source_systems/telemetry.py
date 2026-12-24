@@ -456,10 +456,10 @@ def _after_statement(
         normalized = statement.lower()
         if normalized.startswith("update asset set "):
             assignments = normalized.partition(" where ")[0]
-            for field in ("assignment_resolved_at", "last_seen_at"):
-                if field in assignments:
+            for column_name in ("assignment_resolved_at", "last_seen_at"):
+                if column_name in assignments:
                     kind = "batch" if "asset.id in (" in normalized else "individual"
-                    key = field + "_" + kind
+                    key = column_name + "_" + kind
                     measurement.database[key + "_executions"] += 1
                     measurement.database[key + "_rows"] += max(cursor.rowcount, 0)
 
